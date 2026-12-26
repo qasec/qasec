@@ -1,0 +1,158 @@
+name: release
+
+# Builds qasec for macOS, Linux and Windows and publishes a GitHub release in this
+# repository, where the installers download it:
+#
+#   curl -fsSL https://github.com/qasec/qasec/releases/latest/download/install.sh | sh
+#   irm https://github.com/qasec/qasec/releases/latest/download/install.ps1 | iex
+#
+#   git tag v0.1.0 && git push origin v0.1.0   -> build and publish release v0.1.0
+#   Actions > release > Run workflow           -> build only (files kept as run artifacts)
+#
+# The tag's version must be the one in Cargo.toml. File names are fixed: install.sh
+# and install.ps1 expect exactly these.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.asset }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            asset: qasec-macos-arm64.tar.gz
+          - runner: macos-latest
+            target: x86_64-apple-darwin
+            asset: qasec-macos-x64.tar.gz
+          # musl: one static program that runs on any Linux, whatever its glibc.
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            asset: qasec-linux-x64.tar.gz
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: qasec-linux-arm64.tar.gz
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: qasec-windows-x64.zip
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag's version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [ "$tag" = "$crate" ] || { echo "::error::Tag says $tag, Cargo.toml says $crate"; exit 1; }
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install musl
+        if: contains(matrix.target, 'musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          # C dependencies built with the musl C compiler.
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+        env:
+          TARGET: ${{ matrix.target }}
+
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked --bin qasec --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="target/${{ matrix.target }}/release"
+          asset="${{ matrix.asset }}"
+          stage="$RUNNER_TEMP/stage"; rm -rf "$stage"; mkdir -p "$stage" dist
+          case "${{ matrix.target }}" in
+            *-windows-*)
+              cp "$out/qasec.exe" "$stage/"
+              "$stage/qasec.exe" --version
+              (cd "$stage" && 7z a -tzip "$GITHUB_WORKSPACE/dist/$asset" qasec.exe >/dev/null)
+              ;;
+            *)
+              cp "$out/qasec" "$stage/"
+              strip "$stage/qasec" || true
+              # strip drops the linker's signature; Apple silicon only runs signed code.
+              if [ "$RUNNER_OS" = macOS ]; then codesign --force --sign - "$stage/qasec"; fi
+              # The x64 macOS build can't run on the Apple silicon runner without Rosetta.
+              "$stage/qasec" --version || [ "${{ matrix.target }}" = x86_64-apple-darwin ]
+              tar -czf "dist/$asset" -C "$stage" qasec
+              ;;
+          esac
+          cd dist
+          if command -v sha256sum >/dev/null; then sha256sum "$asset" > "$asset.sha256"
+          else shasum -a 256 "$asset" > "$asset.sha256"; fi
+          ls -l
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          cp install/install.sh install/install.ps1 dist/
+          ls -l dist
+          notes="qasec ${tag#v}: security tests for a web app or API from the command line.
+
+          Install on macOS or Linux:
+
+              curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.sh | sh
+
+          Install on Windows (PowerShell):
+
+              irm https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.ps1 | iex
+
+          Or download the file for your system below and put qasec on your PATH.
+
+          Only run the server checks against systems you own or are allowed to test."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --title "qasec ${tag#v}" --notes "$notes"
+          fi

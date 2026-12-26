@@ -78,4 +78,33 @@ can change data.
 
 ## Install
 
-From this repository, with Rust: `cargo install --path crates/qasec`.
+On macOS or Linux:
+
+```sh
+curl -fsSL https://github.com/qasec/qasec/releases/latest/download/install.sh | sh
+```
+
+On Windows (PowerShell):
+
+```powershell
+irm https://github.com/qasec/qasec/releases/latest/download/install.ps1 | iex
+```
+
+The installer downloads the build for your system, checks its SHA-256, puts `qasec` in
+`~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\qasec`) and adds that folder to your PATH,
+so `qasec` works in any new terminal. Settings are environment variables, passed to `sh`:
+`QASEC_VERSION` (e.g. `v0.1.0`), `QASEC_BIN_DIR`, `QASEC_BASE_URL`, and `QASEC_NO_MODIFY_PATH=1`
+to leave your shell startup file alone.
+
+With Rust: `cargo install --git https://github.com/qasec/qasec`.
+
+### Cutting a release (maintainers)
+
+Bump the version in `Cargo.toml`, then tag it in this repository:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds macOS, Linux and
+Windows binaries and publishes the release with the installers. The tag must match `Cargo.toml`.
