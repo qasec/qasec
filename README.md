@@ -48,9 +48,11 @@ qasec sqli "http://127.0.0.1:8000/search?q=1" --param q
 
 | Command | What it does |
 |---|---|
-| `routes <BASE> [--crawl N] [--no-guess] [--no-check] [--archive]` | Finds a server's routes from its base URL: API docs, sitemaps, links, scripts, and common paths. `--archive` also asks the Wayback Machine (skipped for local addresses). |
+| `routes <BASE> [--crawl N] [--no-guess] [--no-check] [--archive]` | Finds a server's routes from its base URL: API docs, sitemaps, links, scripts, and common paths — including metadata and framework-info endpoints like `/misc/metadata`, `/actuator/env` and `/api-docs` that leak versions, config or routes. `--archive` also asks the Wayback Machine (skipped for local addresses). |
 | `endpoints <BASE> [PATHS]...` | Security headers, CORS, cookies and leaked errors. Paths are `/login`, `POST /api/users/{id}` or full URLs; path parameters get a plain value. Only GETs are sent; other methods are only asked with OPTIONS. |
 | `authn --protected URL [--cred H] [--login-url URL --login-body B --account A] [--failed-logins N]` | Authentication: signed-out access, forged tokens, JWT flaws, and, given a login, account enumeration and lockout. |
+| `otp <URL> [--body B] [--attempts N]` | One-time codes (OTP, 2FA, confirmation): sends wrong codes and reports if the server never limits them, so a short code could be guessed. `--body` has `{code}` where the code goes (default `{"otp":"{code}"}`). |
+| `reset <URL> [--body B] [--account A] [--attempts N]` | Password reset / "forgot": whether the answer reveals which addresses have an account, and whether the mail/text can be sent again and again (flooding). `--body` has `{email}` (default `{"email":"{email}"}`); `--account` is a real address for the enumeration check. |
 | `authz <BASE> --user-a H [--user-b H] [--owned P]... [--admin P]... [--no-guess-admin] [--write-methods]` | Authorization: one user reading another's data (IDOR), admin pages, access-check bypasses. User A's and B's credentials are only sent to `BASE`'s origin. |
 | `rate <URL> [-X METHOD] [--body B] [--count N] [--workers N] [--rotate-ip]` | Sends a burst of requests and reports when, or whether, the server limits them. |
 | `sqli <URL> --param P [--in PLACE] [--value V] [--body B] [--no-fan-out] [--no-evasion]` | SQL injection: quotes, conditions and time delays. A slow reply only counts if it is slow again. |

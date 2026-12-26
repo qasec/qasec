@@ -317,6 +317,33 @@ pub const COMMON: &[&str] = &[
     "__debug__",
     "django-admin",
     "admin/",
+    // Metadata, build and framework-info endpoints that quietly leak versions, config,
+    // routes or secrets. A plain app often keeps these under /misc or /metadata.
+    "metadata",
+    "misc",
+    "misc/metadata",
+    "api/metadata",
+    "api/v1/metadata",
+    "build-info",
+    "buildinfo",
+    "app-info",
+    "actuator",
+    "actuator/env",
+    "actuator/beans",
+    "actuator/mappings",
+    "actuator/configprops",
+    "actuator/heapdump",
+    "actuator/threaddump",
+    "actuator/metrics",
+    "debug/vars",
+    "debug/pprof/",
+    "graphql",
+    "api/graphql",
+    "openapi.json",
+    "swagger.json",
+    "api-docs",
+    "v2/api-docs",
+    ".well-known/openid-configuration",
 ];
 
 /// Common names tried under each API prefix found (`/api`, `/api/v1`).
@@ -2602,6 +2629,23 @@ mod tests {
             api_prefixes(["/api/v1/users", "/api/v1/orders", "/rest/x", "/about"].into_iter()),
             vec!["/api/v1", "/rest"]
         );
+    }
+
+    #[test]
+    fn metadata_paths_are_guessed_and_safe_to_request() {
+        for p in [
+            "misc/metadata",
+            "metadata",
+            "actuator/env",
+            "actuator/heapdump",
+            "api-docs",
+        ] {
+            assert!(COMMON.contains(&p), "COMMON should include {p}");
+            assert!(
+                !unsafe_to_request(&format!("/{p}")),
+                "{p} should be safe to GET"
+            );
+        }
     }
 
     #[test]

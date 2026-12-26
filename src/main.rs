@@ -6,7 +6,9 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use qasec::security_cves::{self as cves, Status};
-use qasec::security_probes::{self as probes, AuthnConfig, AuthzConfig, Check, InjectConfig};
+use qasec::security_probes::{
+    self as probes, AuthFlowConfig, AuthnConfig, AuthzConfig, Check, FlowKind, InjectConfig,
+};
 use qasec::security_routes::{self as routes, Discovered, RoutesConfig};
 use qasec::security_scan::{
     self as scan, Finding, Job, ParamPlace, ParamTarget, Progress, Severity, SqliConfig,
@@ -166,6 +168,35 @@ enum Command {
         /// Wrong passwords to send to that account.
         #[arg(long, default_value_t = 10)]
         failed_logins: usize,
+        #[command(flatten)]
+        http: Http,
+    },
+    /// One-time codes (OTP, 2FA, confirmation): whether a wrong code can be tried without end.
+    Otp {
+        /// The URL where the code is verified.
+        url: String,
+        /// The POST body, with {code} where the one-time code goes. JSON if it starts with {.
+        #[arg(long, default_value = r#"{"otp":"{code}"}"#)]
+        body: String,
+        /// How many wrong codes to try (capped at 50).
+        #[arg(long, default_value_t = 20)]
+        attempts: usize,
+        #[command(flatten)]
+        http: Http,
+    },
+    /// Password reset / "forgot": whether it reveals who has an account, or can be flooded.
+    Reset {
+        /// The URL where a reset is requested.
+        url: String,
+        /// The POST body, with {email} where the address goes. JSON if it starts with {.
+        #[arg(long, default_value = r#"{"email":"{email}"}"#)]
+        body: String,
+        /// A real address that has an account, for the enumeration check.
+        #[arg(long)]
+        account: Option<String>,
+        /// How many times to ask, for the flooding check (capped at 50).
+        #[arg(long, default_value_t = 10)]
+        attempts: usize,
         #[command(flatten)]
         http: Http,
     },
@@ -364,6 +395,41 @@ fn run(command: Command) -> Result<bool, String> {
                 failed_logins,
             };
             let p = wait("authn", move |p, c| probes::authn(cfg, p, c))?;
+            Ok(report_checks(&p.rows))
+        }
+        Command::Otp {
+            url,
+            body,
+            attempts,
+            http,
+        } => {
+            let cfg = AuthFlowConfig {
+                kind: FlowKind::Otp,
+                url,
+                body,
+                extra: headers(&http),
+                account: String::new(),
+                attempts,
+            };
+            let p = wait("otp", move |p, c| probes::auth_flow(cfg, p, c))?;
+            Ok(report_checks(&p.rows))
+        }
+        Command::Reset {
+            url,
+            body,
+            account,
+            attempts,
+            http,
+        } => {
+            let cfg = AuthFlowConfig {
+                kind: FlowKind::Reset,
+                url,
+                body,
+                extra: headers(&http),
+                account: account.unwrap_or_default(),
+                attempts,
+            };
+            let p = wait("reset", move |p, c| probes::auth_flow(cfg, p, c))?;
             Ok(report_checks(&p.rows))
         }
         Command::Authz {

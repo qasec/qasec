@@ -753,6 +753,244 @@ pub fn authn(cfg: AuthnConfig, progress: &Arc<Mutex<Progress<Check>>>, cancel: &
 }
 
 // ---------------------------------------------------------------------------------------
+// One-time codes and password-reset flows
+// ---------------------------------------------------------------------------------------
+
+/// Which unauthenticated flow to probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowKind {
+    /// Verifying a one-time code (OTP, 2FA, email/phone confirmation): the question is
+    /// whether a wrong code can be tried without end.
+    Otp,
+    /// Asking for a reset or "forgot" mail/text: the questions are whether it reveals who
+    /// has an account, and whether it can be sent again and again.
+    Reset,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthFlowConfig {
+    pub kind: FlowKind,
+    /// The endpoint: where a code is verified, or where a reset is requested.
+    pub url: String,
+    /// The POST body. `{code}` marks the one-time code (OTP); `{email}` marks the address
+    /// (reset). JSON when it starts with `{`, a form otherwise.
+    pub body: String,
+    /// Headers sent with every request.
+    pub extra: Vec<(String, String)>,
+    /// A real address or account that exists, for the reset enumeration check. Optional.
+    pub account: String,
+    /// How many wrong codes to try (OTP), or how many times to ask (reset).
+    pub attempts: usize,
+}
+
+/// Never send more than this, however large `attempts` is.
+pub const MAX_FLOW_ATTEMPTS: usize = 50;
+
+/// POST `body` with each `{name}` replaced by its value, quoted for JSON or a form.
+fn post_body(
+    url: &str,
+    body: &str,
+    extra: &[(String, String)],
+    subs: &[(&str, &str)],
+) -> Result<Reply, String> {
+    let json = body.trim_start().starts_with('{');
+    let quote = |v: &str| {
+        if json {
+            let s = serde_json::to_string(v).unwrap_or_default();
+            s[1..s.len() - 1].to_string()
+        } else {
+            scan::encode(v)
+        }
+    };
+    let mut out = body.to_string();
+    for (name, value) in subs {
+        out = out.replace(name, &quote(value));
+    }
+    let mut h = extra.to_vec();
+    h.push((
+        "Content-Type".into(),
+        if json {
+            "application/json"
+        } else {
+            "application/x-www-form-urlencoded"
+        }
+        .into(),
+    ));
+    request("POST", url, &h, Some(&out), Duration::from_secs(20))
+}
+
+pub fn auth_flow(cfg: AuthFlowConfig, progress: &Arc<Mutex<Progress<Check>>>, cancel: &AtomicBool) {
+    let stop = || cancel.load(Ordering::Relaxed);
+    let url = cfg.url.trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+    let path = path_of(&url);
+    let n = cfg.attempts.min(MAX_FLOW_ATTEMPTS);
+    if let Ok(mut p) = progress.lock() {
+        p.total = match cfg.kind {
+            FlowKind::Otp => n + 1,
+            FlowKind::Reset => (if cfg.account.trim().is_empty() { 0 } else { 4 }) + n + 1,
+        };
+    }
+
+    // A code or a reset link in the clear can be read off the wire.
+    if !url.starts_with("https://") && !is_local(&url) {
+        let (title, detail) = match cfg.kind {
+            FlowKind::Otp => (
+                "One-time code sent over plain HTTP",
+                "The code crosses the network readable. Serve this over HTTPS.",
+            ),
+            FlowKind::Reset => (
+                "Reset request over plain HTTP",
+                "The reset link or token crosses the network readable. Serve this over HTTPS.",
+            ),
+        };
+        push(
+            progress,
+            Check::offline("Encryption", "plain http").fail(Severity::High, title, detail),
+        );
+    }
+
+    match cfg.kind {
+        FlowKind::Otp => {
+            // Try wrong codes and watch for a limit. We only ever send codes that are
+            // clearly not a real one; the point is whether the server stops us.
+            let mut hit = None;
+            for i in 0..n {
+                if stop() {
+                    return;
+                }
+                let code = format!("{i:06}");
+                let r = post_body(&url, &cfg.body, &cfg.extra, &[("{code}", &code)]);
+                let is_limited = limited(&r);
+                push(
+                    progress,
+                    Check::new(format!("Wrong code {}", i + 1), format!("POST {path}"), &r).note(
+                        if is_limited {
+                            "limited".to_string()
+                        } else {
+                            outcome(&r)
+                        },
+                    ),
+                );
+                if is_limited {
+                    hit = Some(i + 1);
+                    break;
+                }
+            }
+            let mut c = Check::offline(
+                "Brute force",
+                match hit {
+                    Some(k) => format!("limited after {k} wrong codes"),
+                    None => format!("not limited after {n} wrong codes"),
+                },
+            );
+            if hit.is_none() {
+                c = c.fail(
+                    Severity::High,
+                    format!("One-time code isn't limited after {n} wrong tries"),
+                    "A short code can be found by trying them all. Lock the code after a few wrong tries, expire it quickly, and make it long enough.",
+                );
+            }
+            push(progress, c);
+        }
+        FlowKind::Reset => {
+            // Does the answer say whether an address has an account?
+            if !cfg.account.trim().is_empty() {
+                let nobody = format!("{}@probe.invalid", marker());
+                let (mut real_ms, mut fake_ms) = (Vec::new(), Vec::new());
+                let (mut real, mut fake) = (None, None);
+                for _ in 0..2 {
+                    if stop() {
+                        return;
+                    }
+                    let r = post_body(&url, &cfg.body, &cfg.extra, &[("{email}", &cfg.account)]);
+                    let f = post_body(&url, &cfg.body, &cfg.extra, &[("{email}", &nobody)]);
+                    if let (Ok(r), Ok(f)) = (&r, &f) {
+                        real_ms.push(r.ms);
+                        fake_ms.push(f.ms);
+                    }
+                    push(
+                        progress,
+                        Check::new("Reset, real account", format!("POST {path}"), &r)
+                            .note(outcome(&r)),
+                    );
+                    push(
+                        progress,
+                        Check::new("Reset, no such account", format!("POST {path}"), &f)
+                            .note(outcome(&f)),
+                    );
+                    real = Some(r);
+                    fake = Some(f);
+                }
+                if let (Some(Ok(r)), Some(Ok(f))) = (&real, &fake) {
+                    let rb = r.body.replace(&cfg.account, "{id}");
+                    let fb = f.body.replace(&nobody, "{id}");
+                    let mut c = Check::offline("Account enumeration", "compares the two answers");
+                    if r.status != f.status || rb != fb {
+                        c = c.note("answers differ").fail(Severity::Medium, "Reset tells which accounts exist", format!("The real account got {} ({} bytes) and one that doesn't exist got {} ({} bytes). Answer both the same way.", r.status, rb.len(), f.status, fb.len()));
+                    } else {
+                        let (rm, fm) = (median(real_ms), median(fake_ms));
+                        if rm.abs_diff(fm) > 150 && rm.max(fm) * 2 > rm.min(fm) * 3 {
+                            c = c.note("times differ").fail(Severity::Low, "Reset time shows which accounts exist", format!("The real account took {rm} ms and a missing one {fm} ms. Answer in the same time either way."));
+                        }
+                    }
+                    push(progress, c);
+                }
+            }
+
+            // Can the reset be asked for again and again (mail or text flooding)?
+            let who = if cfg.account.trim().is_empty() {
+                format!("{}@probe.invalid", marker())
+            } else {
+                cfg.account.clone()
+            };
+            let mut hit = None;
+            for i in 0..n {
+                if stop() {
+                    return;
+                }
+                let r = post_body(&url, &cfg.body, &cfg.extra, &[("{email}", &who)]);
+                let is_limited = limited(&r);
+                push(
+                    progress,
+                    Check::new(
+                        format!("Reset request {}", i + 1),
+                        format!("POST {path}"),
+                        &r,
+                    )
+                    .note(if is_limited {
+                        "limited".to_string()
+                    } else {
+                        outcome(&r)
+                    }),
+                );
+                if is_limited {
+                    hit = Some(i + 1);
+                    break;
+                }
+            }
+            let mut c = Check::offline(
+                "Flooding",
+                match hit {
+                    Some(k) => format!("limited after {k} requests"),
+                    None => format!("not limited after {n} requests"),
+                },
+            );
+            if hit.is_none() {
+                c = c.fail(
+                    Severity::Medium,
+                    format!("Reset requests aren't limited after {n}"),
+                    "Anyone can flood a victim with reset mail or texts, and burn your send quota. Limit requests per address and per account.",
+                );
+            }
+            push(progress, c);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Authorization
 // ---------------------------------------------------------------------------------------
 
@@ -2832,6 +3070,108 @@ mod tests {
         assert!(
             checks.iter().any(|c| c.name == "Off-origin target skipped"),
             "a skip notice should be shown"
+        );
+    }
+
+    #[test]
+    fn otp_without_a_limit_is_a_finding() {
+        // Always says the code is wrong, never limits.
+        let url = serve(|_, _| Ans::new(400, "{\"error\":\"invalid code\"}"));
+        let cfg = AuthFlowConfig {
+            kind: FlowKind::Otp,
+            url: format!("{url}/verify"),
+            body: r#"{"otp":"{code}"}"#.into(),
+            extra: Vec::new(),
+            account: String::new(),
+            attempts: 8,
+        };
+        let checks = run(|p, c| auth_flow(cfg, p, c));
+        assert_eq!(
+            failed(&checks),
+            ["One-time code isn't limited after 8 wrong tries"]
+        );
+    }
+
+    #[test]
+    fn otp_that_locks_passes() {
+        let url = serve(|n, _| {
+            if n > 3 {
+                Ans::new(429, "too many attempts").header("Retry-After", "60")
+            } else {
+                Ans::new(400, "{\"error\":\"invalid code\"}")
+            }
+        });
+        let cfg = AuthFlowConfig {
+            kind: FlowKind::Otp,
+            url: format!("{url}/verify"),
+            body: r#"{"otp":"{code}"}"#.into(),
+            extra: Vec::new(),
+            account: String::new(),
+            attempts: 20,
+        };
+        let checks = run(|p, c| auth_flow(cfg, p, c));
+        assert!(
+            failed(&checks).is_empty(),
+            "a locking server should pass: {:?}",
+            failed(&checks)
+        );
+    }
+
+    #[test]
+    fn reset_that_enumerates_and_floods_is_two_findings() {
+        // Different answer for a known address, and never limited.
+        let url = serve(|_, r| {
+            if r.body.contains("ada@example.org") {
+                Ans::new(200, "{\"sent\":true}")
+            } else {
+                Ans::new(404, "{\"error\":\"no such user\"}")
+            }
+        });
+        let cfg = AuthFlowConfig {
+            kind: FlowKind::Reset,
+            url: format!("{url}/forgot"),
+            body: r#"{"email":"{email}"}"#.into(),
+            extra: Vec::new(),
+            account: "ada@example.org".into(),
+            attempts: 6,
+        };
+        let checks = run(|p, c| auth_flow(cfg, p, c));
+        assert_eq!(
+            failed(&checks),
+            [
+                "Reset tells which accounts exist",
+                "Reset requests aren't limited after 6"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_careful_reset_passes() {
+        // Same answer either way, and limits after a few. The threshold is above the 4
+        // enumeration requests so the limit only shows up during the flooding check.
+        let url = serve(|n, _| {
+            if n > 7 {
+                Ans::new(429, "slow down").header("Retry-After", "60")
+            } else {
+                Ans::new(
+                    200,
+                    "{\"message\":\"if that address has an account, we sent a link\"}",
+                )
+            }
+        });
+        let cfg = AuthFlowConfig {
+            kind: FlowKind::Reset,
+            url: format!("{url}/forgot"),
+            body: r#"{"email":"{email}"}"#.into(),
+            extra: Vec::new(),
+            account: "ada@example.org".into(),
+            attempts: 20,
+        };
+        let checks = run(|p, c| auth_flow(cfg, p, c));
+        assert!(
+            failed(&checks).is_empty(),
+            "a careful reset should pass: {:?}",
+            failed(&checks)
         );
     }
 }
