@@ -1,0 +1,39 @@
+# qasec CI. This file lives at crates/qasec/.github/workflows/ci.yml in the monorepo, where
+# GitHub ignores it (Actions only reads the repo-root .github). The mirror sync maps
+# crates/qasec/ to the root of https://github.com/qasec/qasec, so there it becomes
+# .github/workflows/ci.yml and runs as qasec's own CI.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
