@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="qasec" width="320" height="80">
+</p>
+
 # qasec
 
 Security tests for a web app or API from the command line. These are the same checks as the
